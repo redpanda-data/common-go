@@ -27,6 +27,7 @@ type ClusterHealthOverview struct {
 	UnderReplicatedPartitions []string `json:"under_replicated_partitions"`
 	UnderReplicatedCount      *int     `json:"under_replicated_count,omitempty"`
 	HighDiskUsageNodes        []int    `json:"high_disk_usage_nodes,omitempty"`
+	KafkaListenerDownNodes    []int    `json:"kafka_listener_down_nodes,omitempty"`
 }
 
 // PartitionBalancerStatus is the status of the partition auto balancer.
