@@ -672,6 +672,61 @@ func TestGRPC_SwapPolicy(t *testing.T) {
 	}
 }
 
+// --- CheckResource: a handler's own check on a permission no annotation declares ---
+
+func TestGRPC_CheckResource(t *testing.T) {
+	const attach authz.PermissionName = "test_attach_perm"
+	policy := authz.Policy{
+		Roles: []authz.Role{{ID: "Attacher", Permissions: []authz.PermissionName{attach}}},
+		Bindings: []authz.RoleBinding{
+			{Role: "Attacher", Principal: authz.UserPrincipal("writer@redpanda.com"), Scope: testDataplane},
+			{Role: "Attacher", Principal: authz.UserPrincipal("alice@redpanda.com"), Scope: testDataplane + "/widgets/widget-123"},
+		},
+	}
+	interceptor, err := grpcauthz.New(testDataplane, testExtractor, authzcore.StaticPolicy(policy), grpcauthz.WithExtraPermissions(attach))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	for _, tc := range []struct {
+		name    string
+		email   string // empty: no identity in the context
+		resType authz.ResourceType
+		id      authz.ResourceID
+		want    codes.Code
+	}{
+		{"dataplane binding grants any resource", "writer@redpanda.com", "widgets", "widget-456", codes.OK},
+		{"resource binding grants that resource", "alice@redpanda.com", "widgets", "widget-123", codes.OK},
+		{"resource binding denies another", "alice@redpanda.com", "widgets", "widget-456", codes.PermissionDenied},
+		{"unbound user denied", "bob@redpanda.com", "widgets", "widget-123", codes.PermissionDenied},
+		{"empty resource ID refused", "writer@redpanda.com", "widgets", "", codes.InvalidArgument},
+		// A type or ID that is not one segment would name another resource.
+		{"climbing resource ID refused", "writer@redpanda.com", "widgets", "../../other", codes.InvalidArgument},
+		{"invalid resource type is the caller's bug", "writer@redpanda.com", "", "widget-123", codes.Internal},
+		{"climbing resource type is the caller's bug", "writer@redpanda.com", "widgets/..", "widget-123", codes.Internal},
+		// A type may be a path, for a resource nested under another child.
+		{"nested resource type", "writer@redpanda.com", "widget-groups/g1/widgets", "widget-123", codes.OK},
+		{"no identity", "", "widgets", "widget-123", codes.Internal},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			if tc.email != "" {
+				ctx = ctxAsIncoming(tc.email)
+			}
+			if got := status.Code(interceptor.CheckResource(ctx, tc.resType, tc.id, attach)); got != tc.want {
+				t.Fatalf("got %v, want %v", got, tc.want)
+			}
+		})
+	}
+
+	// Without WithExtraPermissions the permission is never compiled into the
+	// policy, so even the dataplane-wide binding is denied.
+	undeclared := newTestInterceptor(t, policy)
+	if got := status.Code(undeclared.CheckResource(ctxAsIncoming("writer@redpanda.com"), "widgets", "widget-123", attach)); got != codes.PermissionDenied {
+		t.Fatalf("undeclared permission: got %v, want PermissionDenied", got)
+	}
+}
+
 // --- Race: concurrent requests + policy swaps ---
 
 func TestGRPC_ConcurrentRequestsAndSwaps(t *testing.T) {

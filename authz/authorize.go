@@ -12,6 +12,7 @@ package authz
 import (
 	"fmt"
 	"slices"
+	"strings"
 )
 
 // Authorizer is the primary interface in order to check if a principal is granted
@@ -42,10 +43,12 @@ func (r *ResourcePolicy) Authorizer(perm PermissionName) Authorizer {
 }
 
 // SubResourceAuthorizer returns an [Authorizer] for a child resource and the given permission.
-// The permission must have been provided to NewResourcePolicy.
+// The permission must have been provided to NewResourcePolicy. The ID must be a single path
+// segment and the type a path of them (such as "sandbox-classes/c1/sandboxes"); otherwise the
+// child would name another resource, so the authorizer denies everyone.
 func (r *ResourcePolicy) SubResourceAuthorizer(t ResourceType, id ResourceID, perm PermissionName) Authorizer {
 	parentAuth, ok := r.authorizersByPerm[perm]
-	if !ok {
+	if !ok || !IsResourcePath(string(t)) || !IsPathSegment(string(id)) {
 		// Return an authorizer that always denies
 		return &authorizerImpl{checkers: nil}
 	}
@@ -188,4 +191,22 @@ func (a *authorizerImpl) Check(p PrincipalID) bool {
 		}
 	}
 	return false
+}
+
+// IsPathSegment reports whether s is a single, literal resource name segment, so that joining it
+// onto a resource name cannot climb out of that resource.
+func IsPathSegment(s string) bool {
+	return s != "" && s != "." && s != ".." && !strings.Contains(s, "/")
+}
+
+// IsResourcePath reports whether s is one or more path segments joined by "/", each of them
+// literal (see [IsPathSegment]), so that joining it onto a resource name descends without
+// climbing out. A resource type may be such a path; an ID must be a single segment.
+func IsResourcePath(s string) bool {
+	for seg := range strings.SplitSeq(s, "/") {
+		if !IsPathSegment(seg) {
+			return false
+		}
+	}
+	return true
 }

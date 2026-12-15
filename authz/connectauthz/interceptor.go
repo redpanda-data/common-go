@@ -218,7 +218,7 @@ func connectError(b *authzcore.Base, d *authzcore.Denial) *connect.Error {
 	case authzcore.DenialForbidden:
 		code = connect.CodePermissionDenied
 		reason = commonv1.Reason_REASON_PERMISSION_DENIED.String()
-	case authzcore.DenialEmptyResourceID:
+	case authzcore.DenialEmptyResourceID, authzcore.DenialInvalidResourceID:
 		code = connect.CodeInvalidArgument
 		reason = commonv1.Reason_REASON_INVALID_INPUT.String()
 	default:

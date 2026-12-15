@@ -82,6 +82,14 @@ const (
 	DenialEmptyResourceID
 	// DenialForbidden indicates the principal lacks the required permission.
 	DenialForbidden
+	// DenialInvalidResourceID indicates a resource ID that is not a single
+	// path segment (see [authz.IsPathSegment]), so would name another
+	// resource.
+	DenialInvalidResourceID
+	// DenialInvalidResourceType indicates a resource type, chosen by the
+	// caller's code rather than the request, that is not a path of literal
+	// segments (see [authz.IsResourcePath]): a bug in the caller.
+	DenialInvalidResourceType
 )
 
 // Denial is a structured authorization failure returned by CheckAccess.
@@ -144,6 +152,11 @@ type Config struct {
 	// TracerProvider is the OpenTelemetry tracer provider for authorization spans.
 	// Defaults to the global provider if nil.
 	TracerProvider trace.TracerProvider
+	// ExtraPermissions are permissions no method annotation declares, which
+	// callers check themselves with [Base.CheckResource]. They are compiled
+	// into the policy alongside the annotated ones; a permission in neither
+	// is always denied.
+	ExtraPermissions []authz.PermissionName
 }
 
 // Base is the shared authorization core. It owns the policy state,
@@ -189,7 +202,7 @@ func New(cfg Config) (*Base, error) {
 		tp = otel.GetTracerProvider()
 	}
 
-	allPerms := discoverAllPermissions(files)
+	allPerms := discoverAllPermissions(files, cfg.ExtraPermissions)
 
 	if cfg.PolicyWatch == nil {
 		return nil, errors.New("PolicyWatch is required (use authz.StaticPolicy for a fixed policy)")
@@ -358,6 +371,9 @@ func (b *Base) CheckAccess(ctx context.Context, method string, principal authz.P
 			attribute.String("rp.authz.resource_type", ma.Auth.GetResourceType()),
 			attribute.String("rp.authz.resource_id", resourceID),
 		)
+		if d := b.checkResourceName(span, method, principal, perm, ma.Auth.GetResourceType(), resourceID); d != nil {
+			return d
+		}
 	}
 
 	rp := b.resourcePolicy.Load()
@@ -394,6 +410,71 @@ func (b *Base) CheckAccess(ctx context.Context, method string, principal authz.P
 		"method", method,
 		"principal", string(principal),
 		"permission", perm)
+	return nil
+}
+
+// CheckResource checks principal for perm on the child resourceType/resourceID
+// of the base resource, as [Base.CheckAccess] does for an annotated method that
+// names one resource. It is for checks a handler makes itself, such as on each
+// of several resources a request refers to, which a method annotation (one
+// resource per call) cannot express. perm must be in [Config.ExtraPermissions]
+// or a method annotation; any other permission is denied.
+func (b *Base) CheckResource(ctx context.Context, principal authz.PrincipalID, resourceType authz.ResourceType, resourceID authz.ResourceID, perm authz.PermissionName) *Denial {
+	_, span := b.tracer.Start(ctx, "authz.check_resource",
+		trace.WithAttributes(
+			attribute.String("rp.authz.principal", string(principal)),
+			attribute.String("rp.authz.permission", string(perm)),
+			attribute.String("rp.authz.resource_type", string(resourceType)),
+			attribute.String("rp.authz.resource_id", string(resourceID)),
+		),
+	)
+	defer span.End()
+
+	if resourceID == "" {
+		span.SetAttributes(attribute.String("rp.authz.decision", "denied"))
+		span.SetStatus(otelcodes.Error, "empty resource ID")
+		b.logger.Warn("Authorization denied",
+			"principal", string(principal),
+			"permission", string(perm),
+			"resource_type", string(resourceType),
+			"reason", "empty_resource_id")
+		return &Denial{
+			Kind:         DenialEmptyResourceID,
+			Message:      "resource ID is required",
+			Permission:   string(perm),
+			Principal:    principal,
+			ResourceType: string(resourceType),
+		}
+	}
+	if d := b.checkResourceName(span, "", principal, string(perm), string(resourceType), string(resourceID)); d != nil {
+		return d
+	}
+
+	if !b.resourcePolicy.Load().SubResourceAuthorizer(resourceType, resourceID, perm).Check(principal) {
+		span.SetAttributes(attribute.String("rp.authz.decision", "denied"))
+		span.SetStatus(otelcodes.Error, "permission denied")
+		b.logger.Warn("Authorization denied",
+			"principal", string(principal),
+			"permission", string(perm),
+			"resource_type", string(resourceType),
+			"resource_id", string(resourceID),
+			"reason", "forbidden")
+		return &Denial{
+			Kind:         DenialForbidden,
+			Message:      fmt.Sprintf("principal %s lacks permission %s", principal, perm),
+			Permission:   string(perm),
+			Principal:    principal,
+			ResourceType: string(resourceType),
+			ResourceID:   b.qualifiedResourceID(string(resourceType), string(resourceID)),
+		}
+	}
+
+	span.SetAttributes(attribute.String("rp.authz.decision", "granted"))
+	b.logger.Info("Authorization granted",
+		"principal", string(principal),
+		"permission", string(perm),
+		"resource_type", string(resourceType),
+		"resource_id", string(resourceID))
 	return nil
 }
 
@@ -435,6 +516,9 @@ func (b *Base) FilterCollection(ma *MethodAuthz, principal authz.PrincipalID, re
 
 	perm := authz.PermissionName(each.GetPermission())
 	resType := authz.ResourceType(each.GetResourceType())
+	if !authz.IsResourcePath(string(resType)) {
+		return fmt.Errorf("authz: invalid each.resource_type %q (must be a path of non-empty segments, none of them . or ..)", resType)
+	}
 	rp := b.resourcePolicy.Load()
 	list := refl.Mutable(fd).List()
 
@@ -447,7 +531,7 @@ func (b *Base) FilterCollection(ma *MethodAuthz, principal authz.PrincipalID, re
 			return fmt.Errorf("authz: collection item has no field %q", idField)
 		}
 		resourceID := fmt.Sprint(itemRefl.Get(idFd).Interface())
-		if resourceID == "" {
+		if !b.checkableCollectionItemID(principal, perm, resType, resourceID) {
 			continue
 		}
 
@@ -479,11 +563,77 @@ func (b *Base) LookupMethodAuthz(fullMethod string) *MethodAuthz {
 	return ma
 }
 
+// qualifiedResourceID names the child resource for a denial. It joins the
+// parts as they are rather than with [authz.ResourceName.Child], which cleans
+// the path: a denial must name the resource the caller asked for.
 func (b *Base) qualifiedResourceID(resourceType, resourceID string) string {
 	if resourceType == "" || resourceID == "" {
 		return resourceID
 	}
-	return string(b.resourceName.Child(authz.ResourceType(resourceType), authz.ResourceID(resourceID)))
+	return string(b.resourceName) + "/" + resourceType + "/" + resourceID
+}
+
+// checkableCollectionItemID reports whether a collection item's ID can be
+// checked. An item without one is dropped quietly; one whose ID is not a
+// single path segment is dropped with a warning, since the service returned
+// an ID it would refuse to check.
+func (b *Base) checkableCollectionItemID(principal authz.PrincipalID, perm authz.PermissionName, resType authz.ResourceType, resourceID string) bool {
+	if resourceID == "" {
+		return false
+	}
+	if !authz.IsPathSegment(resourceID) {
+		b.logger.Warn("Authorization filtered out a collection item with an invalid resource ID",
+			"principal", string(principal),
+			"permission", string(perm),
+			"resource_type", string(resType),
+			"resource_id", resourceID,
+			"reason", "invalid_resource_id")
+		return false
+	}
+	return true
+}
+
+// checkResourceName denies a resource ID that is not a single path segment, or
+// a type that is not a path of them, which would name a resource other than
+// the one checked. Either
+// means a caller is broken -- the type always, since the caller's code picks
+// it -- so both are logged, the type at Error.
+func (b *Base) checkResourceName(span trace.Span, method string, principal authz.PrincipalID, perm, resourceType, resourceID string) *Denial {
+	var kind DenialKind
+	var reason string
+	switch {
+	case !authz.IsResourcePath(resourceType):
+		kind, reason = DenialInvalidResourceType, "invalid_resource_type"
+		b.logger.Error("Authorization denied: the caller passed an invalid resource type",
+			"method", method,
+			"principal", string(principal),
+			"permission", perm,
+			"resource_type", resourceType,
+			"resource_id", resourceID,
+			"reason", reason)
+	case !authz.IsPathSegment(resourceID):
+		kind, reason = DenialInvalidResourceID, "invalid_resource_id"
+		b.logger.Warn("Authorization denied: the caller passed an invalid resource ID",
+			"method", method,
+			"principal", string(principal),
+			"permission", perm,
+			"resource_type", resourceType,
+			"resource_id", resourceID,
+			"reason", reason)
+	default:
+		return nil
+	}
+	span.SetAttributes(attribute.String("rp.authz.decision", "denied"))
+	span.SetStatus(otelcodes.Error, reason)
+	return &Denial{
+		Kind:         kind,
+		Method:       method,
+		Message:      "resource ID must be a single path segment, and the type a path of them",
+		Permission:   perm,
+		Principal:    principal,
+		ResourceType: resourceType,
+		ResourceID:   resourceID,
+	}
 }
 
 func (b *Base) resolveMethodAuthz(fullMethod string) *MethodAuthz {
@@ -589,7 +739,7 @@ func evalFieldPath(req any, celExpr string) string {
 	return ""
 }
 
-func discoverAllPermissions(files *protoregistry.Files) []authz.PermissionName {
+func discoverAllPermissions(files *protoregistry.Files, extra []authz.PermissionName) []authz.PermissionName {
 	seen := make(map[authz.PermissionName]struct{})
 	var perms []authz.PermissionName
 
@@ -599,6 +749,9 @@ func discoverAllPermissions(files *protoregistry.Files) []authz.PermissionName {
 			seen[pn] = struct{}{}
 			perms = append(perms, pn)
 		}
+	}
+	for _, p := range extra {
+		add(string(p))
 	}
 
 	files.RangeFiles(func(fd protoreflect.FileDescriptor) bool {
