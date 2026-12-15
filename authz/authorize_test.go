@@ -374,6 +374,11 @@ func TestSubResourceAuthorizer(t *testing.T) {
 				Principal: "user:frank",
 				Scope:     "organizations/acme/resourcegroups/foo/dataplanes/bar/mcpservers/*",
 			},
+			{
+				Role:      "mcpserver.user",
+				Principal: "user:mallory",
+				Scope:     "organizations/acme/resourcegroups/foo/dataplanes/elsewhere",
+			},
 		},
 	}
 
@@ -442,6 +447,32 @@ func TestSubResourceAuthorizer(t *testing.T) {
 	// Frank should have access to any mcpserver (wildcard mcpservers/*)
 	if !otherMcpServerAuthorizer.Check("user:frank") {
 		t.Error("Expected frank to have tool_invoke permission on other mcpserver (wildcard mcpservers/*)")
+	}
+
+	// An ID that is not a single segment, or a type with an empty, . or .. segment, would name
+	// another resource: everyone is denied, including mallory, whose binding is on the dataplane
+	// it would climb to.
+	for _, c := range []struct {
+		t  authz.ResourceType
+		id authz.ResourceID
+	}{
+		{"mcpservers", "../../elsewhere"},
+		{"mcpservers", "../../elsewhere/mcpservers/qux"},
+		{"mcpservers", "qux/x"},
+		{"mcpservers", ".."},
+		{"mcpservers", ""},
+		{"", "qux"},
+		{"../../elsewhere/mcpservers", "qux"},
+		{"mcpservers/../..", "elsewhere"},
+		{"mcpservers//x", "qux"},
+		{"mcpservers/", "qux"},
+	} {
+		a := resourcePolicy.SubResourceAuthorizer(c.t, c.id, "tool_invoke")
+		for _, p := range []authz.PrincipalID{"user:mallory", "user:alice"} {
+			if a.Check(p) {
+				t.Errorf("Expected %s to NOT have tool_invoke permission on %q/%q", p, c.t, c.id)
+			}
+		}
 	}
 }
 

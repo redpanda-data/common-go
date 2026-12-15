@@ -38,6 +38,7 @@ type options struct {
 	files          *protoregistry.Files
 	skipPrefixes   []string
 	tracerProvider trace.TracerProvider
+	extraPerms     []authz.PermissionName
 }
 
 // WithLogger sets the logger for authorization events.
@@ -70,6 +71,13 @@ func WithTracerProvider(tp trace.TracerProvider) Option {
 	return func(o *options) { o.tracerProvider = tp }
 }
 
+// WithExtraPermissions adds permissions that no method annotation declares,
+// for handlers to check with [Interceptor.CheckResource].
+// Like [WithSkipPrefixes], a later call replaces the permissions of an earlier one.
+func WithExtraPermissions(perms ...authz.PermissionName) Option {
+	return func(o *options) { o.extraPerms = perms }
+}
+
 // Interceptor is a gRPC authorization interceptor. Use [New] to create one.
 type Interceptor struct {
 	base             *authzcore.Base
@@ -99,13 +107,14 @@ func New(
 	}
 
 	base, err := authzcore.New(authzcore.Config{
-		Logger:         o.logger,
-		ResourceName:   resourceName,
-		PolicyWatch:    policy,
-		Domain:         o.domain,
-		Files:          o.files,
-		SkipPrefixes:   o.skipPrefixes,
-		TracerProvider: o.tracerProvider,
+		Logger:           o.logger,
+		ResourceName:     resourceName,
+		PolicyWatch:      policy,
+		Domain:           o.domain,
+		Files:            o.files,
+		SkipPrefixes:     o.skipPrefixes,
+		TracerProvider:   o.tracerProvider,
+		ExtraPermissions: o.extraPerms,
 	})
 	if err != nil {
 		return nil, err
@@ -183,6 +192,24 @@ func (i *Interceptor) Stream() grpc.StreamServerInterceptor {
 	}
 }
 
+// CheckResource checks the caller in ctx for perm on the child
+// resourceType/resourceID of the base resource, for a handler that has to
+// check resources its method annotation cannot name, such as each of a list
+// in the request. perm must be passed to [WithExtraPermissions] or declared by
+// a method annotation; any other permission is denied. It returns nil or a
+// gRPC status error, as the interceptor would.
+func (i *Interceptor) CheckResource(ctx context.Context, resourceType authz.ResourceType, resourceID authz.ResourceID, perm authz.PermissionName) error {
+	principal, ok := i.extractPrincipal(ctx)
+	if !ok {
+		i.logger.Warn("Authorization denied", "permission", string(perm), "reason", "no_identity")
+		return status.Error(codes.Internal, "no identity in context")
+	}
+	if denial := i.base.CheckResource(ctx, principal, resourceType, resourceID, perm); denial != nil {
+		return grpcError(i.base, denial)
+	}
+	return nil
+}
+
 // LookupMethodAuthz resolves a method name to its authorization info.
 func (i *Interceptor) LookupMethodAuthz(fullMethod string) *authzcore.MethodAuthz {
 	return i.base.LookupMethodAuthz(fullMethod)
@@ -208,7 +235,7 @@ func grpcError(b *authzcore.Base, d *authzcore.Denial) error {
 	case authzcore.DenialForbidden:
 		code = codes.PermissionDenied
 		reason = commonv1.Reason_REASON_PERMISSION_DENIED.String()
-	case authzcore.DenialEmptyResourceID:
+	case authzcore.DenialEmptyResourceID, authzcore.DenialInvalidResourceID:
 		code = codes.InvalidArgument
 		reason = commonv1.Reason_REASON_INVALID_INPUT.String()
 	default:
