@@ -117,18 +117,39 @@ func createFederationClient(ctx context.Context, logger *slog.Logger, audience s
 }
 
 func (g *gcpSecretsManager) GetSecretValue(ctx context.Context, key string) (string, bool) {
+	value, err := g.readSecretValue(ctx, key)
+	if err != nil && status.Code(err) != codes.NotFound {
+		g.logger.With("error", err, "key", key).Error("Failed to look up secret")
+	}
+	return value, err == nil
+}
+
+func (g *gcpSecretsManager) LookupSecretValue(ctx context.Context, key string) (string, error) {
+	value, err := g.readSecretValue(ctx, key)
+	if err == nil {
+		return value, nil
+	}
+	if status.Code(err) != codes.NotFound {
+		return "", fmt.Errorf("failed to read secret %q: %w", key, err)
+	}
+	_, metadataErr := g.client.GetSecret(ctx, &secretmanagerpb.GetSecretRequest{Name: g.getSecretID(key)})
+	if status.Code(metadataErr) == codes.NotFound {
+		return "", fmt.Errorf("%w: %q: %w", ErrSecretNotFound, key, metadataErr)
+	}
+	if metadataErr != nil {
+		return "", fmt.Errorf("failed to confirm secret %q exists: %w", key, metadataErr)
+	}
+	return "", fmt.Errorf("failed to read secret %q: %w", key, err)
+}
+
+func (g *gcpSecretsManager) readSecretValue(ctx context.Context, key string) (string, error) {
 	resp, err := g.client.AccessSecretVersion(ctx, &secretmanagerpb.AccessSecretVersionRequest{
 		Name: g.getLatestSecretID(key),
 	})
 	if err != nil {
-		if status.Code(err) != codes.NotFound {
-			g.logger.With("error", err, "key", key).Error("Failed to look up secret")
-		}
-		return "", false
+		return "", err
 	}
-
-	value := string(resp.Payload.Data)
-	return value, true
+	return string(resp.GetPayload().GetData()), nil
 }
 
 func (g *gcpSecretsManager) CheckSecretExists(ctx context.Context, key string) bool {

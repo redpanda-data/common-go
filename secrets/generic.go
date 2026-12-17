@@ -18,6 +18,7 @@ package secrets
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strings"
 
@@ -35,6 +36,46 @@ type SecretAPI interface {
 	// Global tags will overwrite any provided tags with the same keys.
 	UpdateSecret(ctx context.Context, key string, value string, tags map[string]string) error
 	DeleteSecret(ctx context.Context, key string) error
+}
+
+// ErrSecretNotFound means the requested secret does not exist or a field is
+// missing from a secret containing valid JSON.
+var ErrSecretNotFound = errors.New("secret not found")
+
+// ErrSecretScheduledForDeletion means the AWS store confirmed the secret is
+// scheduled for deletion.
+var ErrSecretScheduledForDeletion = errors.New("secret is scheduled for deletion")
+
+type secretGetter interface {
+	GetSecretValue(context.Context, string) (string, bool)
+}
+
+type secretLookup interface {
+	LookupSecretValue(context.Context, string) (string, error)
+}
+
+// LookupSecretValue reads a secret from any store with a GetSecretValue method,
+// SecretAPI included, and reports a missing secret separately from other
+// failures. A store with a LookupSecretValue(context.Context, string)
+// (string, error) method answers the call. The AWS, GCP and in-memory stores,
+// and providers from NewSecretProvider, have one. For any other store, Azure
+// included, a failed read returns an error that is not ErrSecretNotFound.
+// A wrapper that embeds SecretAPI does not get the method from the store it
+// wraps, so it must define its own LookupSecretValue to pass the answer on.
+//
+// The AWS and GCP stores confirm absence with a metadata call, so the caller
+// also needs secretsmanager:DescribeSecret or secretmanager.secrets.get.
+// Without it, a missing secret is reported as a read failure, not
+// ErrSecretNotFound.
+func LookupSecretValue(ctx context.Context, store secretGetter, key string) (string, error) {
+	if lookup, ok := store.(secretLookup); ok {
+		return lookup.LookupSecretValue(ctx, key)
+	}
+	value, ok := store.GetSecretValue(ctx, key)
+	if !ok {
+		return "", fmt.Errorf("secret %q lookup failed", key)
+	}
+	return value, nil
 }
 
 // SecretProviderFn is a secret API provider function type.
@@ -63,6 +104,24 @@ func (s *secretProvider) GetSecretValue(ctx context.Context, key string) (string
 	}
 
 	return getJSONValue(value, field)
+}
+
+func (s *secretProvider) LookupSecretValue(ctx context.Context, key string) (string, error) {
+	secretName, field, ok := s.trimPrefixAndSplit(key)
+	if !ok {
+		return "", fmt.Errorf("%w: %q", ErrSecretNotFound, key)
+	}
+	value, err := LookupSecretValue(ctx, s.SecretAPI, secretName)
+	if err != nil || field == "" {
+		return value, err
+	}
+	if fieldValue, found := getJSONValue(value, field); found {
+		return fieldValue, nil
+	}
+	if !gjson.Valid(value) {
+		return "", fmt.Errorf("secret %q value is not valid JSON", secretName)
+	}
+	return "", fmt.Errorf("%w: secret %q has no field %q", ErrSecretNotFound, secretName, field)
 }
 
 // CheckSecretExists checks if the secret exists.
