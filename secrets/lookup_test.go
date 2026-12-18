@@ -106,6 +106,22 @@ func TestLookupSecretValueCloudErrors(t *testing.T) {
 			metadataCase: "exists", outcome: lookupReadFailed, logged: true, awsErrorCode: "InvalidRequestException",
 		},
 		{
+			name: "AWS read denied for a missing secret", only: "AWS",
+			aws:          fakeResponse{http.StatusBadRequest, `{"__type":"AccessDeniedException","message":"not authorized"}`},
+			metadataCase: "missing", outcome: lookupNotFound, logged: true, awsErrorCode: "ResourceNotFoundException",
+			wantErrorText: "secret metadata not found",
+		},
+		{
+			name: "AWS read and metadata denied", only: "AWS",
+			aws:          fakeResponse{http.StatusBadRequest, `{"__type":"AccessDeniedException","message":"not authorized"}`},
+			metadataCase: "denied", outcome: lookupReadFailed, logged: true, awsErrorCode: "AccessDeniedException",
+		},
+		{
+			name: "AWS read denied for an existing secret", only: "AWS",
+			aws:          fakeResponse{http.StatusBadRequest, `{"__type":"AccessDeniedException","message":"not authorized"}`},
+			metadataCase: "exists", outcome: lookupReadFailed, logged: true, awsErrorCode: "AccessDeniedException",
+		},
+		{
 			name: "AWS binary payload", only: "AWS",
 			aws:     fakeResponse{http.StatusOK, `{"SecretBinary":"dGVzdC12YWx1ZQ=="}`},
 			outcome: lookupReadFailed, logged: true,

@@ -27,6 +27,7 @@ import (
 	"github.com/aws/aws-sdk-go-v2/service/secretsmanager"
 	"github.com/aws/aws-sdk-go-v2/service/secretsmanager/types"
 	"github.com/aws/aws-sdk-go-v2/service/sts"
+	"github.com/aws/smithy-go"
 )
 
 type awsSecretsManager struct {
@@ -66,6 +67,15 @@ func (a *awsSecretsManager) GetSecretValue(ctx context.Context, key string) (str
 	return value, err == nil
 }
 
+// isAWSAccessDenied reports whether err is an AccessDeniedException. A caller
+// whose read grant is conditioned on resource tags gets it for a secret that
+// does not exist, because a missing secret has no tags to match. The SDK has
+// no typed error for it.
+func isAWSAccessDenied(err error) bool {
+	var apiErr smithy.APIError
+	return errors.As(err, &apiErr) && apiErr.ErrorCode() == "AccessDeniedException"
+}
+
 func (a *awsSecretsManager) LookupSecretValue(ctx context.Context, key string) (string, error) {
 	value, err := a.readSecretValue(ctx, key)
 	if err == nil {
@@ -74,7 +84,7 @@ func (a *awsSecretsManager) LookupSecretValue(ctx context.Context, key string) (
 	var notFound *types.ResourceNotFoundException
 	// A secret scheduled for deletion fails the read with InvalidRequestException.
 	var invalidRequest *types.InvalidRequestException
-	if !errors.As(err, &notFound) && !errors.As(err, &invalidRequest) {
+	if !errors.As(err, &notFound) && !errors.As(err, &invalidRequest) && !isAWSAccessDenied(err) {
 		return "", fmt.Errorf("failed to read secret %q: %w", key, err)
 	}
 	described, metadataErr := a.client.DescribeSecret(ctx, &secretsmanager.DescribeSecretInput{SecretId: &key})
