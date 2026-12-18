@@ -14,7 +14,10 @@
 
 package secrets
 
-import "context"
+import (
+	"context"
+	"fmt"
+)
 
 // NewInMemoryStore creates a SecretAPI backed by a static map.
 // Useful for testing and local development.
@@ -33,6 +36,14 @@ type inMemoryStore struct {
 func (s *inMemoryStore) GetSecretValue(_ context.Context, key string) (string, bool) {
 	v, ok := s.secrets[key]
 	return v, ok
+}
+
+func (s *inMemoryStore) LookupSecretValue(ctx context.Context, key string) (string, error) {
+	value, ok := s.GetSecretValue(ctx, key)
+	if !ok {
+		return "", fmt.Errorf("%w: %q", ErrSecretNotFound, key)
+	}
+	return value, nil
 }
 
 func (s *inMemoryStore) CheckSecretExists(_ context.Context, key string) bool {

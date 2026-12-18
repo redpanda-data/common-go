@@ -583,3 +583,76 @@ func Test_secretManager_TagOverwriting(t *testing.T) {
 		})
 	}
 }
+
+func TestLookupSecretValueWithPrefixAndJSONField(t *testing.T) {
+	store := NewInMemoryStore(map[string]string{
+		"app/slack":  `{"signing":"test-value"}`,
+		"app/broken": `{"signing":`,
+		"app/loose":  `{"signing":"test-value",}`,
+		"app/plain":  "test-value",
+		"app/empty":  "",
+		"":           "wrong-prefix-value",
+	})
+	provider, err := NewSecretProvider(store, "app/", "secrets.")
+	require.NoError(t, err)
+
+	value, err := LookupSecretValue(t.Context(), provider, "secrets.slack.signing")
+	require.NoError(t, err)
+	assert.Equal(t, "test-value", value)
+
+	value, err = LookupSecretValue(t.Context(), provider, "secrets.plain")
+	require.NoError(t, err)
+	assert.Equal(t, "test-value", value)
+
+	value, err = LookupSecretValue(t.Context(), provider, "other.plain")
+	require.ErrorIs(t, err, ErrSecretNotFound)
+	require.ErrorContains(t, err, `"other.plain"`)
+	assert.Empty(t, value)
+
+	value, err = LookupSecretValue(t.Context(), provider, "secrets.empty")
+	require.NoError(t, err)
+	assert.Empty(t, value)
+
+	value, err = LookupSecretValue(t.Context(), provider, "secrets.missing")
+	assert.Empty(t, value)
+	require.ErrorIs(t, err, ErrSecretNotFound)
+	require.ErrorContains(t, err, `"app/missing"`)
+
+	value, err = LookupSecretValue(t.Context(), provider, "secrets.slack.missing")
+	assert.Empty(t, value)
+	require.ErrorIs(t, err, ErrSecretNotFound)
+	require.ErrorContains(t, err, `secret "app/slack" has no field "missing"`)
+
+	_, err = LookupSecretValue(t.Context(), provider, "secrets.missing.signing")
+	require.ErrorIs(t, err, ErrSecretNotFound)
+	require.ErrorContains(t, err, `"app/missing"`)
+
+	value, err = LookupSecretValue(t.Context(), provider, "secrets.broken.signing")
+	require.Error(t, err)
+	require.NotErrorIs(t, err, ErrSecretNotFound)
+	require.ErrorContains(t, err, `"app/broken"`)
+	assert.Empty(t, value)
+
+	legacyValue, ok := provider.GetSecretValue(t.Context(), "secrets.loose.signing")
+	require.True(t, ok)
+	value, err = LookupSecretValue(t.Context(), provider, "secrets.loose.signing")
+	require.NoError(t, err)
+	assert.Equal(t, legacyValue, value)
+}
+
+type legacyLookupStore struct{ found bool }
+
+func (s legacyLookupStore) GetSecretValue(context.Context, string) (string, bool) {
+	return "test-value", s.found
+}
+
+func TestLookupSecretValueLegacyFallback(t *testing.T) {
+	value, err := LookupSecretValue(t.Context(), legacyLookupStore{found: true}, "test-key")
+	require.NoError(t, err)
+	require.Equal(t, "test-value", value)
+
+	value, err = LookupSecretValue(t.Context(), legacyLookupStore{found: false}, "test-key")
+	require.ErrorContains(t, err, `"test-key"`)
+	require.NotErrorIs(t, err, ErrSecretNotFound)
+	require.Empty(t, value)
+}

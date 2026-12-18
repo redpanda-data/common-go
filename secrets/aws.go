@@ -58,18 +58,50 @@ func NewAWSSecretsManager(ctx context.Context, logger *slog.Logger, region strin
 }
 
 func (a *awsSecretsManager) GetSecretValue(ctx context.Context, key string) (string, bool) {
+	value, err := a.readSecretValue(ctx, key)
+	var notFound *types.ResourceNotFoundException
+	if err != nil && !errors.As(err, &notFound) {
+		a.logger.With("error", err, "key", key).Error("Failed to look up secret")
+	}
+	return value, err == nil
+}
+
+func (a *awsSecretsManager) LookupSecretValue(ctx context.Context, key string) (string, error) {
+	value, err := a.readSecretValue(ctx, key)
+	if err == nil {
+		return value, nil
+	}
+	var notFound *types.ResourceNotFoundException
+	// A secret scheduled for deletion fails the read with InvalidRequestException.
+	var invalidRequest *types.InvalidRequestException
+	if !errors.As(err, &notFound) && !errors.As(err, &invalidRequest) {
+		return "", fmt.Errorf("failed to read secret %q: %w", key, err)
+	}
+	described, metadataErr := a.client.DescribeSecret(ctx, &secretsmanager.DescribeSecretInput{SecretId: &key})
+	var metadataNotFound *types.ResourceNotFoundException
+	if errors.As(metadataErr, &metadataNotFound) {
+		return "", fmt.Errorf("%w: %q: %w", ErrSecretNotFound, key, metadataErr)
+	}
+	if metadataErr != nil {
+		return "", fmt.Errorf("failed to confirm secret %q exists: %w", key, metadataErr)
+	}
+	if described.DeletedDate != nil {
+		return "", fmt.Errorf("%w: %q: %w", ErrSecretScheduledForDeletion, key, err)
+	}
+	return "", fmt.Errorf("failed to read secret %q: %w", key, err)
+}
+
+func (a *awsSecretsManager) readSecretValue(ctx context.Context, key string) (string, error) {
 	value, err := a.client.GetSecretValue(ctx, &secretsmanager.GetSecretValueInput{
 		SecretId: &key,
 	})
 	if err != nil {
-		var nf *types.ResourceNotFoundException
-		if !errors.As(err, &nf) {
-			a.logger.With("error", err, "key", key).Error("Failed to look up secret")
-		}
-		return "", false
+		return "", err
 	}
-
-	return *value.SecretString, true
+	if value.SecretString == nil {
+		return "", errors.New("secret does not have a string value")
+	}
+	return *value.SecretString, nil
 }
 
 func (a *awsSecretsManager) CheckSecretExists(ctx context.Context, key string) bool {
